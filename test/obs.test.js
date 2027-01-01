@@ -12,25 +12,186 @@ const [, script] = html.match(/<script type="module">([\s\S]*?)<\/script>/);
 
 // Exercise the actual OBS message handler without a browser or video files.
 function createPlayer() {
+	const classes = new Set();
+	const media = () => ({ removeAttribute(name) { delete this[name]; } });
 	const elements = {
-		video: { play() {}, addEventListener() {} },
-		"track-captions": {},
-		"status-bar": { classList: { add() {}, remove() {} } },
-		status: { clientHeight: 46 },
+		video: { ...media(), play() {}, pause() {}, load() {} },
+		"track-captions": media(),
+		"status-bar": { classList: {
+			add: (...names) => names.forEach(name => classes.add(name)),
+			remove: (...names) => names.forEach(name => classes.delete(name)),
+		} },
+		status: { clientHeight: 46, replaceChildren(...spans) { this.innerText = spans.map(s => s.textContent).join(""); } },
 		state: { dataset: {} },
 		icon: {},
 		description: {},
 	};
-	let socket;
+	const sockets = [];
+	const timers = new Map();
+	const errors = [];
 	runInNewContext(script, {
-		document: { getElementById: id => elements[id] },
+		location: { protocol: "https:", host: "example.test:8443" },
+		document: { getElementById: id => elements[id], createElement: () => ({}) },
 		getComputedStyle: () => ({ fontSize: "32px" }),
-		WebSocket: class { constructor() { socket = this; } },
-		setTimeout: resolve => resolve(),
-		clearTimeout() {},
+		WebSocket: class {
+			static OPEN = 1;
+			readyState = 1;
+			reports = [];
+			constructor(url) { this.url = url; sockets.push(this); }
+			send(message) { this.reports.push(JSON.parse(message)); }
+		},
+		setTimeout(callback, ms) { timers.set(callback, ms); return callback; },
+		clearTimeout: key => timers.delete(key),
+		console: { error: (...args) => errors.push(args) },
 	});
-	return { elements, send: data => socket.onmessage({ data: JSON.stringify(data) }) };
+	const send = data => sockets.at(-1).onmessage({ data: data ? JSON.stringify(data) : "", target: sockets.at(-1) });
+	return { elements, send, classes, timers, sockets, errors };
 }
+
+test("切歌后只显示当前作品的投票人，清屏撤销翻页计时", async () => {
+	const { send, elements, timers, classes } = createPlayer();
+	const { video, status } = elements;
+	const voter = Array.from({ length: 80 }, (_, i) => "作者" + i).join("、");
+	await send({ text: "A", description: "BV1", voter });
+	await send({ text: "B", description: "BV2", voter: "乙" });
+	video.duration = 60;
+	video.currentTime = 40;
+	video.ontimeupdate();
+	assert.equal(status.innerText, "B");
+	video.currentTime = 55;
+	video.ontimeupdate();
+	assert.equal(status.innerText, "乙");
+	assert.equal(video.ontimeupdate, null);
+
+	await send({ text: "A", description: "BV1", voter });
+	video.ontimeupdate();
+	assert.ok(classes.has("voter"));
+	assert.equal(timers.size, 1);
+	await send(null);
+	assert.ok(classes.has("emergency"));
+	assert.ok(classes.has("hide"));
+	assert.equal(video.src, undefined);
+	assert.equal(elements["track-captions"].src, undefined);
+	assert.equal(timers.size, 0);
+});
+
+test("旧的 play() 晚于切歌或清屏完成，不覆盖新标题、不弹窗", async () => {
+	const { send, elements, errors, timers } = createPlayer();
+	let finish;
+	elements.video.play = () => new Promise(resolve => { finish = resolve; });
+	const first = send({ text: "A", description: "BV1", voter: "甲" });
+	elements.video.play = () => {};
+	await send({ text: "B", description: "BV2" });
+	finish();
+	await first;
+	assert.equal(elements.status.innerText, "B");
+	assert.equal(elements.video.ontimeupdate, null);
+
+	let cancel;
+	elements.video.play = () => new Promise((_, reject) => { cancel = reject; });
+	const pending = send({ text: "C", description: "BV3" });
+	await send(null);
+	cancel(new DOMException("interrupted", "AbortError"));
+	await pending;
+	assert.equal(errors.length, 0);
+	assert.equal(timers.size, 0);
+});
+
+test("输出页使用当前主机重连，退避时间有上限，成功后重置", () => {
+	const { sockets, timers } = createPlayer();
+	assert.equal(sockets[0].url, "wss://example.test:8443/ws?role=output");
+	for (const delay of [1000, 2000, 4000, 8000, 10000, 10000]) {
+		sockets.at(-1).onclose();
+		const [[reconnect, ms]] = timers;
+		assert.equal(ms, delay);
+		timers.delete(reconnect);
+		reconnect();
+	}
+	assert.equal(sockets.length, 7);
+	sockets.at(-1).onopen();
+	sockets.at(-1).onclose();
+	assert.deepEqual([...timers.values()], [1000]);
+});
+
+test("输出页等待实际起播，清屏后丢弃旧播放结果，媒体错误只回报一次", async () => {
+	const { elements: { video }, sockets, send } = createPlayer();
+	const phrase = { text: "测试", description: "BV1" };
+	const { reports } = sockets[0];
+	let finish;
+	video.play = () => new Promise(resolve => { finish = resolve; });
+	const pending = send({ id: 1, phrase });
+	assert.deepEqual(reports, []);
+	await send({ id: 2, phrase: null });
+	finish();
+	await pending;
+	assert.deepEqual(reports, [{ id: 2, status: "cleared" }]);
+
+	video.play = () => Promise.reject(new Error("未找到文件"));
+	await send({ id: 3, phrase });
+	video.onerror();
+	video.play = () => Promise.resolve();
+	await send({ id: 4, phrase });
+	video.onerror();
+	assert.deepEqual(reports.slice(1), [
+		{ id: 3, status: "error" }, { id: 4, status: "playing" }, { id: 4, status: "error" },
+	]);
+});
+
+test("重连带上已执行的清屏编号，后续播放不丢失编号", async () => {
+	const { sockets, send, timers, elements } = createPlayer();
+	await send({ id: 1, phrase: null, clearId: "clear-1" });
+	await send({ id: 2, phrase: { text: "新视频", description: "BV2" } });
+	sockets[0].onclose();
+	const [reconnect] = [...timers].find(([, ms]) => ms === 1000);
+	reconnect();
+	assert.equal(new URL(sockets[1].url).searchParams.get("cleared"), "clear-1");
+	assert.equal(elements.video.src, "/videos/[BV2].mp4");
+});
+
+test("片尾名单保留 1080p 正常停留时间，换行较多和短视频也能在片尾前翻完", async () => {
+	const names = Array.from({ length: 7 }, (_, i) => String(i).repeat(80));
+	async function measure(lines, secondsLeft, rate = 1) {
+		const { send, timers, elements: { video, status } } = createPlayer();
+		await send({ text: "A", description: "BV1", voter: names.join("、") });
+		Object.assign(video, { currentTime: 0, duration: secondsLeft, playbackRate: rate });
+		status.clientHeight = 46 * lines;
+		video.ontimeupdate();
+		const delays = [];
+		for (const name of names) {
+			assert.equal(status.innerText, name);
+			const [[tick, ms]] = timers;
+			timers.delete(tick);
+			delays.push(ms);
+			video.currentTime += ms * rate / 1000;
+			tick();
+		}
+		assert.equal(timers.size, 0);
+		assert.ok((video.duration - video.currentTime) / rate >= 0.499);
+		return delays;
+	}
+	assert.deepEqual(await measure(2, 48.9), Array(7).fill(6000));
+	await measure(4, 48.9);
+	await measure(2, 20);
+	await measure(3, 80, 2);
+});
+
+test("长短两页合计能放下时，保留长页的完整停留时间", async () => {
+	const { elements: { video, status }, send, timers } = createPlayer();
+	const names = ["甲".repeat(70), "乙".repeat(60), "丙".repeat(20)];
+	await send({ text: "作品", description: "BV1", voter: names.join("、") });
+	Object.defineProperty(status, "clientHeight", {
+		get() { return status.innerText.includes("、") ? 3 * 46 : 46; },
+	});
+	Object.assign(video, { currentTime: 0, duration: 13.75, playbackRate: 1 });
+	video.ontimeupdate();
+	const [[next, duration]] = timers;
+	assert.equal(duration, 8000);
+	video.currentTime += 8;
+	timers.delete(next);
+	next();
+	assert.equal(status.innerText, names[2]);
+	assert.deepEqual([...timers.values()], [4000]);
+});
 
 test("特殊字符不影响视频和字幕路径，HUD 保留原标题", async () => {
 	const { elements, send } = createPlayer();

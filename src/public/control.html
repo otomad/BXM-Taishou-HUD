@@ -56,8 +56,26 @@
 
 		.form {
 			display: flex;
+			align-items: center;
+			flex-wrap: wrap;
 			gap: 10px;
 			width: 100%;
+		}
+
+		#feedback {
+			color: #33536b;
+			font-size: 13px;
+		}
+
+		#feedback.error {
+			color: #b42318;
+		}
+
+		@media (max-width: 680px) {
+			#feedback {
+				order: 1;
+				width: 100%;
+			}
 		}
 
 		/* select {
@@ -152,7 +170,7 @@
 				display: flex;
 				flex-direction: column;
 				width: 100%;
-				height: 70dvh;
+				height: min(70dvh, calc(100dvh - 200px));
 				overflow: auto;
 				flex-grow: 1;
 				border: 0;
@@ -171,22 +189,6 @@
 			padding: 4px 8px;
 			font-size: 13px;
 			gap: 10px;
-
-			.content {
-				text-align: justify;
-				
-				> * {
-					margin-right: 0.5em;
-				}
-			}
-
-			.type {
-				font-weight: bold;
-			}
-
-			.description {
-				opacity: 0.7;
-			}
 
 			&:nth-child(odd) {
 				background-color: #00000003;
@@ -321,7 +323,8 @@
 
 				
 				<div class="form">
-					<input type="range" name="volume" id="volume" max="100" min="0" value="100">
+					<input type="range" name="volume" id="volume" aria-label="音量" max="100" min="0" value="100">
+					<span id="feedback" role="status" aria-live="polite"></span>
 					<button type="button" class="btn danger" id="clear-btn">紧急清屏</button>
 					<button type="button" class="btn" id="send-btn">发送</button>
 				</div>
@@ -333,42 +336,130 @@
 	</div>
 
 	<script type="module">
-		const sendBtn = document.getElementById("send-btn"),
-			clearBtn = document.getElementById("clear-btn"),
-			time = document.getElementById("time"),
-			volume = document.getElementById("volume");
+		const list = document.getElementById("phrases");
+		const volume = document.getElementById("volume");
+		const feedback = document.getElementById("feedback");
+		const time = document.getElementById("time");
+		let phrases = [];
+		let commandId = 0;
+		let connection;
+		let retryDelay = 1000;
+		let deadline;
+		let lastResult;
+		let timedOut = false;
+		let action;
 
-		sendBtn.addEventListener("click", () => {
-			if (!document.getElementById("phrases").value) {
-				alert('未选择发送内容');
+		function report(message, error = false) {
+			feedback.textContent = message;
+			feedback.classList.toggle("error", error);
+		}
+
+		function startDeadline() {
+			clearTimeout(deadline);
+			timedOut = false;
+			deadline = setTimeout(() => {
+				timedOut = true;
+				if (lastResult) showResult(lastResult);
+				else report(`${action}确认超时，请检查服务连接`, true);
+			}, 8000);
+		}
+
+		function showResult(result) {
+			if (result.requestId !== commandId) return;
+			if (lastResult && result.total > lastResult.total) startDeadline();
+			lastResult = result;
+			if (result.superseded) {
+				clearTimeout(deadline);
+				report("其他指令已接管输出", true);
 				return;
 			}
-			const msg = phrases[document.getElementById("phrases").value];
-			if (volume.value)
-				msg.volume = volume.value / 100;
-			const url = new URL("/api/send", location.origin);
-			url.searchParams.set("msg", JSON.stringify(msg));
-			fetch(url);
-		});
+			const { total, confirmed, failed, disconnected } = result;
+			const pending = total - confirmed - failed - disconnected;
+			if (!pending) clearTimeout(deadline);
+			if (!total) {
+				report(action === "清屏" ? "暂无在线输出页，重连后将自动清屏" : "播放未送达，请先连接 OBS 输出页", true);
+			} else if (confirmed === total) {
+				report(`${action === "播放" ? "已开始播放" : "已清屏"}（${confirmed}/${total}）`);
+			} else {
+				const details = [
+					`${action}确认 ${confirmed}/${total}`,
+					failed && `${failed} 个失败`,
+					disconnected && `${disconnected} 个已断开`,
+					pending && `${pending} 个${timedOut ? "确认超时" : "等待确认"}`,
+				].filter(Boolean);
+				report(details.join("，"), failed + disconnected > 0 || timedOut);
+			}
+		}
 
-		clearBtn.addEventListener("click", () => {
-			fetch("/api/send?msg");
-		});
+		function connect() {
+			const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+			const socket = new WebSocket(`${protocol}//${location.host}/ws?role=control`);
+			const handshake = setTimeout(() => {
+				report("控制台连接超时，请确认服务已更新并重启", true);
+			}, 5000);
+			socket.onmessage = event => {
+				if (!event.data) return;
+				const result = JSON.parse(event.data);
+				if (result.ready) {
+					clearTimeout(handshake);
+					connection = socket;
+					retryDelay = 1000;
+					report("控制台已连接");
+				} else {
+					showResult(result);
+				}
+			};
+			socket.onclose = () => {
+				connection = null;
+				clearTimeout(handshake);
+				clearTimeout(deadline);
+				report("控制台连接中断，正在重连", true);
+				setTimeout(connect, retryDelay);
+				retryDelay = Math.min(retryDelay * 2, 10000);
+			};
+		}
 
-		const phrases = await (await fetch("/api/phrases")).json();
-		for (let i = 0; i < phrases.length; i++) {
-			const phrase = phrases[i];
-			const label = document.createElement("option");
-			label.classList.add("label");
-			label.value = i;
-			label.innerHTML = `
-				<div class="content">
-					${phrase.total ? `<span>${phrase.total}</span>` : ''}
-					${"text,description".split(",").map(item =>
-						`<span class="${item}">${phrase[item]}</span>`).join("")}
-				</div>
-			`;
-			document.getElementById("phrases").append(label);
+		// 播放和清屏共用一条有序连接。断线期间不缓存指令，避免重连后误播。
+		function send(phrase) {
+			action = phrase === null ? "清屏" : "播放";
+			if (connection?.readyState !== WebSocket.OPEN) {
+				report(`${action}未发送，请检查控制台连接`, true);
+				return;
+			}
+			lastResult = null;
+			connection.send(JSON.stringify({ requestId: ++commandId, phrase }));
+			report(`等待输出页确认${action}…`);
+			startDeadline();
+		}
+		connect();
+
+		document.getElementById("send-btn").addEventListener("click", () => {
+			if (list.selectedOptions.length !== 1) {
+				report("请选择一部作品", true);
+				return;
+			}
+			const msg = { ...phrases[list.value], volume: Number(volume.value) / 100 };
+			send(msg);
+		});
+		document.getElementById("clear-btn").addEventListener("click", () => send(null));
+
+		try {
+			const response = await fetch("/api/phrases");
+			if (!response.ok) throw new Error(response.status);
+			phrases = await response.json();
+			for (const [index, phrase] of phrases.entries()) {
+				const label = document.createElement("option");
+				label.className = "label";
+				label.value = index;
+				label.textContent = [
+					phrase.total != null ? `${phrase.total} 票` : "",
+					phrase.text,
+					phrase.description ? `[${phrase.description}]` : "",
+				].filter(Boolean).join("　");
+				list.append(label);
+			}
+		} catch {
+			report("作品列表加载失败，请检查服务后刷新", true);
 		}
 
 		setInterval(() => {

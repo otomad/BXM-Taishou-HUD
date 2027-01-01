@@ -1,17 +1,20 @@
-import http from "http";
-import serverHandler from "./app.js";
+import { execFile } from "node:child_process";
+import { createHudServer } from "./app.js";
 import consoleColors from "./utils/console-colors.js";
-import { exec } from "child_process";
-import WebSocket from "../node_modules/ws/index.js";
 
 const PORT = 2333;
-const URL = `http://localhost:${PORT}/`;
+const url = `http://localhost:${PORT}/`;
+const { server } = createHudServer();
 
-const server = http.createServer(serverHandler);
-export const socket = new WebSocket.Server({ server, path: "/ws" });
+server.listen(PORT, () => {
+	const colors = consoleColors.foreground;
+	console.log(`  ${colors.green}➜${colors.white} Start BXM Taishou HUD Server: ${colors.yellow}${url}`);
+	if (process.env.BROWSER === "none") return;
 
-const colors = consoleColors.foreground;
-console.log(`  ${colors.green}➜${colors.white} Start BXM Taishou HUD Server: ${colors.yellow}${URL}`);
-exec(`start ${URL}`);
-
-server.listen(PORT);
+	const [command, ...args] = process.platform === "win32"
+		? ["cmd.exe", "/c", "start", "", url]
+		: [process.platform === "darwin" ? "open" : "xdg-open", url];
+	execFile(command, args, error => {
+		if (error) console.warn(`无法自动打开浏览器，请手动访问 ${url}`);
+	});
+});

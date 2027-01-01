@@ -202,6 +202,8 @@
 
 	<script type="module">
 		const APPARENT_LINE_HEIGHT = 14;
+		const VOTER_PAGE_SECONDS = 7;
+		const HIDE_DURATION_MS = 500;
 		const icon = document.getElementById("icon"),
 			state = document.getElementById("state"),
 			text = document.getElementById("status"),
@@ -211,139 +213,165 @@
 			video = document.getElementById("video"),
 			trackCaptions = document.getElementById("track-captions");
 
-		let timeoutId;
-		const delay = ms => new Promise(resolve => timeoutId = setTimeout(resolve, ms))
-		let webSocket;
+		let playbackId = 0;
+		let pageTimer;
+		let lastClearId;
 
-		function start() {
-			// const TARGET_WIDTH = 1280, TARGET_HEIGHT = 720;
-			// window.resizeBy(TARGET_WIDTH - window.innerWidth, TARGET_HEIGHT - window.innerHeight);
-
-			if (webSocket) webSocket.close();
-
-			webSocket = new WebSocket("ws://localhost:2333/ws");
-
-			webSocket.onmessage = async e => {
-				const { data: response } = e;
-
-				const statusBar = {
-					show() {
-						statusBarEl.classList.remove("hide", "emergency");
-						clearTimeout(timeoutId);
-					},
-					hide(emergency = false) {
-						statusBarEl.classList.add(...["hide", emergency && "emergency"].filter(token => token));
-						clearTimeout(timeoutId);
-					},
-				}
-
-				if (!response) { // 紧急清屏
-					statusBar.hide(true);
-					video.src = '';
-					trackCaptions.src = '';
-					return;
-				}
-				const data = JSON.parse(response);
-
-				// 按 BV 号匹配本地文件。普通注释仍按完整文件名查找。
-				const mediaName = /^BV[0-9A-Za-z]+$/.test(data.description)
-					? `[${data.description}]`
-					: encodeURIComponent(`${data.text} [${data.description}]`);
-				video.src = `/videos/${mediaName}.mp4`;
-				trackCaptions.src = `/videos/${mediaName}.vtt`;
-				video.volume = data.volume;
-				try {
-					await video.play();
-				}
-				catch (e) {
-					alert(e)
-					return;
-				}
-
-				statusBarEl.classList.remove("playing", "voter");
-				icon.textContent = "play_arrow";
-				state.textContent = "正在播放";
-				statusBarEl.classList.add("playing");
-
-				const split_pages = (txt) => {
-					const PAGE_LIMIT = 140;
-					let pages = [];
-					while (txt.length) {
-						// No need to slice -- done
-						if (txt.length <= PAGE_LIMIT) {
-							pages.push(txt);
-							txt = "";
-							break;
-						}
-
-						// Search from behind of slice for separator
-						const sliced = txt.slice(0, PAGE_LIMIT),
-							index = sliced.split("").reverse().join("").search(/(?<!^)(?:(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_])|(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_]))(?!$)/u),
-							contains = index !== -1,
-							cutoff = sliced.length - index;
-						// Clump cut string into a page -- o/w take whole sliced string
-						pages.push(contains ? sliced.slice(0, cutoff) : sliced);
-						txt = txt.slice(contains ? cutoff : PAGE_LIMIT);
-					}
-					return pages;
-				};
-
-				const show_page = async (pages, desc, do_split) => {
-					state.dataset.page_counter = '';
-					description.textContent = desc;
-
-					statusBar.show();
-
-					if (do_split) {
-						pages = pages.map(p => p.split('、').filter(s => s !== '' && s !== '、').map((w, i, pp) => {
-							let el = document.createElement('SPAN');
-							el.innerText = (i + 1 === pp.length) ? w : w + '、';
-							return el;
-						}));
-					}
-
-					for (let i = 0; i < pages.length; i++) {
-						const page = pages[i];
-
-						state.dataset.page_counter = `(${i + 1}/${pages.length})`;
-
-						text.innerHTML = '';
-						if (do_split)
-							page.forEach(el => text.appendChild(el));
-						else
-							text.innerText = page;
-
-						const lines = text.clientHeight / (statusFontSize + APPARENT_LINE_HEIGHT);
-						// 如果一切正常，保证是整数。
-						await delay(2000 * lines + 2000);
-					}
-
-					statusBar.hide();
-				};
-
-				const video_voter_handler = () => {
-					const pages = split_pages(data.voter);
-					if (video.duration - video.currentTime < pages.length * 7) { // crude af
-						video.removeEventListener('timeupdate', video_voter_handler);
-
-						statusBarEl.classList.remove("playing", "voter");
-						icon.textContent = "person";
-						state.textContent = "投票作者";
-						statusBarEl.classList.add("voter");
-
-						show_page(pages, '', true);
-					}
-				};
-				video.addEventListener('timeupdate', video_voter_handler);
-				await show_page(split_pages(data.text), data.description, false);
-			};
-
-			webSocket.onclose = () => {
-				webSocket = null;
-			};
+		function remainingSeconds() {
+			return (video.duration - video.currentTime) / (video.playbackRate || 1);
 		}
 
-		start();
+		function hideStatus(emergency = false) {
+			clearTimeout(pageTimer);
+			statusBarEl.classList.add("hide");
+			if (emergency) statusBarEl.classList.add("emergency");
+		}
+
+		function voterPages(voter) {
+			const pages = [];
+			let page = [];
+			let length = 0;
+			for (const name of voter.split("、").filter(Boolean)) {
+				if (length && length + 1 + name.length > 140) {
+					pages.push(page);
+					page = [];
+					length = 0;
+				}
+				length += (length ? 1 : 0) + name.length;
+				page.push(name);
+			}
+			if (page.length) pages.push(page);
+			return pages;
+		}
+
+		function showPages(pages, desc, showVoters) {
+			clearTimeout(pageTimer);
+			statusBarEl.classList.remove("hide", "emergency", "playing", "voter");
+			statusBarEl.classList.add(showVoters ? "voter" : "playing");
+			icon.textContent = showVoters ? "person" : "play_arrow";
+			state.textContent = showVoters ? "投票作者" : "正在播放";
+			description.textContent = desc;
+
+			function readingTime() {
+				const lines = text.clientHeight / (statusFontSize + APPARENT_LINE_HEIGHT);
+				return 2000 * lines + 2000;
+			}
+
+			// 按输出页实际宽度测量每页行数。长页和短页共用片尾时间。
+			const slides = showVoters && pages.map(page => {
+				const names = page.map((name, i) => {
+					const el = document.createElement("span");
+					el.textContent = i === page.length - 1 ? name : name + "、";
+					return el;
+				});
+				text.replaceChildren(...names);
+				return { names, duration: readingTime() };
+			});
+			let timeNeeded = showVoters ? slides.reduce((sum, slide) => sum + slide.duration, 0) : 0;
+
+			function showPage(index) {
+				state.dataset.page_counter = `(${index + 1}/${pages.length})`;
+				let delay;
+				if (showVoters) {
+					const { names, duration } = slides[index];
+					text.replaceChildren(...names);
+					const budget = Math.max(0, remainingSeconds() * 1000 - HIDE_DURATION_MS);
+					delay = duration * Math.min(1, budget / timeNeeded);
+					timeNeeded -= duration;
+				} else {
+					text.innerText = pages[index];
+					delay = readingTime();
+				}
+				pageTimer = setTimeout(() => {
+					if (index + 1 < pages.length) showPage(index + 1);
+					else hideStatus();
+				}, delay);
+			}
+			showPage(0);
+		}
+
+		async function handleMessage({ data: message, target: socket }) {
+			let command;
+			try {
+				command = message === "" ? null : JSON.parse(message);
+			} catch {
+				return;
+			}
+			// 兼容旧接口的作品对象和空字符串。新版指令带有服务端分配的编号。
+			const tracked = Number.isSafeInteger(command?.id) && "phrase" in command;
+			const data = tracked ? command.phrase : command;
+			if (data !== null && (typeof data?.text !== "string" || typeof data.description !== "string")) return;
+
+			// 切歌或清屏时，同时撤销上一部作品的播放回调、投票名单和翻页计时。
+			const id = ++playbackId;
+			function acknowledge(status) {
+				if (tracked && id === playbackId && socket.readyState === WebSocket.OPEN)
+					socket.send(JSON.stringify({ id: command.id, status }));
+			}
+			video.ontimeupdate = null;
+			video.onerror = null;
+			hideStatus(true);
+			video.pause();
+			if (data === null) {
+				video.removeAttribute("src");
+				trackCaptions.removeAttribute("src");
+				video.load();
+				if (tracked && command.clearId) lastClearId = command.clearId;
+				acknowledge("cleared");
+				return;
+			}
+
+			// 按 BV 号匹配本地文件。普通注释仍按完整文件名查找。
+			const mediaName = /^BV[0-9A-Za-z]+$/.test(data.description)
+				? `[${data.description}]`
+				: encodeURIComponent(`${data.text} [${data.description}]`);
+			let failed = false;
+			function playbackFailed(error) {
+				if (id !== playbackId || failed) return;
+				failed = true;
+				video.ontimeupdate = null;
+				hideStatus(true);
+				console.error("视频播放失败", data.description, error);
+				acknowledge("error");
+			}
+			video.onerror = () => playbackFailed(video.error);
+			video.src = `/videos/${mediaName}.mp4`;
+			trackCaptions.src = `/videos/${mediaName}.vtt`;
+			video.volume = Number.isFinite(data.volume) ? Math.min(1, Math.max(0, data.volume)) : 1;
+			try {
+				await video.play();
+			} catch (error) {
+				playbackFailed(error);
+				return;
+			}
+			if (id !== playbackId || failed) return;
+			acknowledge("playing");
+
+			const pages = voterPages(typeof data.voter === "string" ? data.voter : "");
+			if (pages.length) {
+				video.ontimeupdate = () => {
+					if (remainingSeconds() < pages.length * VOTER_PAGE_SECONDS) {
+						video.ontimeupdate = null;
+						showPages(pages, "", true);
+					}
+				};
+			}
+			showPages(data.text.match(/[\s\S]{1,140}/gu) || [""], data.description, false);
+		}
+
+		let retryDelay = 1000;
+		function connect() {
+			const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+			const cleared = lastClearId ? `&cleared=${encodeURIComponent(lastClearId)}` : "";
+			const socket = new WebSocket(`${protocol}//${location.host}/ws?role=output${cleared}`);
+			socket.onopen = () => { retryDelay = 1000; };
+			socket.onmessage = handleMessage;
+			socket.onclose = () => {
+				setTimeout(connect, retryDelay);
+				retryDelay = Math.min(retryDelay * 2, 10000);
+			};
+		}
+		connect();
 	</script>
 </body>
 
