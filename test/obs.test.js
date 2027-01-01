@@ -203,15 +203,70 @@ test("特殊字符不影响视频和字幕路径，HUD 保留原标题", async (
 	}
 });
 
-test("榜单中的每个视频和字幕均使用对应的 BV 号", async () => {
+test("榜单仅三条黑屏报幕，其余视频和字幕均使用对应的 BV 号", async () => {
 	const phrases = JSON.parse(await readFile(new URL("../src/phrases.json", import.meta.url), "utf8"));
-	const { elements, send } = createPlayer();
+	const { elements, send, classes, timers } = createPlayer();
+	const announcements = ["BV1dRuy61Esy", "BV16jobBWETv", "BV1YX3D6FED8"];
+	assert.deepEqual(phrases.filter(p => p.announcementOnly).map(p => p.description), announcements);
+	let plays = 0;
+	elements.video.play = () => { plays++; };
 	for (const phrase of phrases) {
 		await send(phrase);
+		if (phrase.announcementOnly) {
+			assert.ok(classes.has("announcement"));
+			assert.equal(elements.video.hidden, true);
+			assert.equal(elements.video.src, undefined);
+			assert.equal(elements["track-captions"].src, undefined);
+			assert.equal(elements.video.ontimeupdate, null);
+			assert.equal(elements.status.innerText, phrase.text);
+			assert.equal(elements.description.textContent, phrase.description);
+			const advance = () => {
+				assert.equal(timers.size, 1);
+				const [[next, ms]] = timers;
+				assert.equal(ms, 4000);
+				timers.delete(next);
+				next();
+			};
+			advance();
+			assert.ok(classes.has("voter"));
+			assert.equal(elements.status.innerText, phrase.voter);
+			advance();
+			assert.ok(classes.has("hide"));
+			assert.equal(elements.video.hidden, true);
+			assert.equal(timers.size, 0);
+			continue;
+		}
+		assert.equal(elements.video.hidden, false);
+		assert.ok(classes.has("playing"));
 		const base = `/videos/[${phrase.description}]`;
 		assert.equal(elements.video.src, base + ".mp4");
 		assert.equal(elements["track-captions"].src, base + ".vtt");
 	}
+	assert.equal(plays, phrases.length - announcements.length);
+});
+
+test("黑屏报幕中断加载中的视频，切歌和清屏均撤销报幕", async () => {
+	const { elements, send, classes, timers, sockets } = createPlayer();
+	const phrase = { text: "普通视频", description: "BV1" };
+	const announcement = { text: "黑屏", description: "BV2", voter: "甲", announcementOnly: true };
+	let finish;
+	elements.video.play = () => new Promise(resolve => { finish = resolve; });
+	const pending = send({ id: 1, phrase });
+	await send({ id: 2, phrase: null, announcement, clearId: "black" });
+	finish();
+	await pending;
+	assert.equal(elements.status.innerText, "黑屏");
+	assert.deepEqual(sockets[0].reports, [{ id: 2, status: "announced" }]);
+	const [oldTimer] = timers.keys();
+	elements.video.play = () => {};
+	await send(phrase);
+	assert.equal(elements.video.hidden, false);
+	assert.equal(timers.has(oldTimer), false);
+	assert.equal(elements.status.innerText, phrase.text);
+	await send(announcement);
+	await send(null);
+	assert.equal(timers.size, 0);
+	assert.ok(classes.has("hide"));
 });
 
 test("从 OBS 请求到本地文件，按末尾的 BV 号匹配，兼容普通注释", async t => {

@@ -377,9 +377,9 @@
 			const pending = total - confirmed - failed - disconnected;
 			if (!pending) clearTimeout(deadline);
 			if (!total) {
-				report(action === "清屏" ? "暂无在线输出页，重连后将自动清屏" : "播放未送达，请先连接 OBS 输出页", true);
+				report(action === "清屏" ? "暂无在线输出页，重连后将自动清屏" : `${action}未送达，请先连接 OBS 输出页`, true);
 			} else if (confirmed === total) {
-				report(`${action === "播放" ? "已开始播放" : "已清屏"}（${confirmed}/${total}）`);
+				report(`${action === "清屏" ? "已清屏" : "已开始" + action}（${confirmed}/${total}）`);
 			} else {
 				const details = [
 					`${action}确认 ${confirmed}/${total}`,
@@ -421,7 +421,7 @@
 
 		// 播放和清屏共用一条有序连接。断线期间不缓存指令，避免重连后误播。
 		function send(phrase) {
-			action = phrase === null ? "清屏" : "播放";
+			action = phrase === null ? "清屏" : phrase.announcementOnly === true ? "报幕" : "播放";
 			if (connection?.readyState !== WebSocket.OPEN) {
 				report(`${action}未发送，请检查控制台连接`, true);
 				return;
@@ -453,6 +453,7 @@
 				label.value = index;
 				label.textContent = [
 					phrase.total != null ? `${phrase.total} 票` : "",
+					phrase.announcementOnly === true ? "【黑屏报幕】" : "",
 					phrase.text,
 					phrase.description ? `[${phrase.description}]` : "",
 				].filter(Boolean).join("　");

@@ -2,3 +2,9 @@ node_modules
 .DS_Store
 *.mp4
 *.vtt
+/src/public/videos/c.txt
+/src/public/videos/cookies.txt
+/src/public/videos/*.exe
+/src/public/videos/*.part*
+/src/public/videos/*.ytdl
+/src/public/videos/*.m4a

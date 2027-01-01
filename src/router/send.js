@@ -14,9 +14,10 @@ export function createPlaybackChannel(socket) {
 
 	function makeCommand(phrase) {
 		const id = ++nextId;
-		if (phrase !== null) return { id, phrase };
+		if (phrase !== null && phrase.announcementOnly !== true) return { id, phrase };
+		// 旧输出页只识别 phrase，收到黑屏报幕也会先清屏。重连时仅补清屏。
 		lastClear = { id, phrase: null, clearId: randomUUID() };
-		return lastClear;
+		return phrase === null ? lastClear : { ...lastClear, announcement: phrase };
 	}
 
 	function report() {
@@ -24,7 +25,7 @@ export function createPlaybackChannel(socket) {
 		let confirmed = 0, failed = 0;
 		for (const state of states.values()) {
 			if (state === "error") failed++;
-			if (state === "playing" || state === "cleared") confirmed++;
+			if (state === current.expected) confirmed++;
 		}
 		send(controller, { requestId, total, confirmed, failed, disconnected });
 	}
@@ -46,11 +47,12 @@ export function createPlaybackChannel(socket) {
 			if (client.readyState !== WebSocket.OPEN) continue;
 			states.set(client, "pending");
 			if (supportsReports) send(client, command);
-			else client.send(phrase === null ? "" : JSON.stringify(phrase));
+			else client.send(command.phrase === null ? "" : JSON.stringify(phrase));
 		}
-		current = { id: command.id, controller, requestId, clear: phrase === null, states, total: states.size, disconnected: 0 };
+		const expected = phrase === null ? "cleared" : command.announcement ? "announced" : "playing";
+		current = { id: command.id, controller, requestId, expected, states, total: states.size, disconnected: 0 };
 		report();
-		if (!states.size && !current.clear) current = null;
+		if (!states.size && expected !== "cleared") current = null;
 	}
 
 	socket.on("connection", (client, request) => {
@@ -61,7 +63,7 @@ export function createPlaybackChannel(socket) {
 		else outputs.set(client, role === "output");
 		if (role === "output" && lastClear) {
 			const cleared = params.get("cleared") === lastClear.clearId;
-			if (current?.id === lastClear.id) {
+			if (current?.id === lastClear.id && current.expected === "cleared") {
 				current.states.set(client, cleared ? "cleared" : "pending");
 				current.total++;
 				report();
@@ -82,8 +84,7 @@ export function createPlaybackChannel(socket) {
 				return;
 			}
 			if (!current || current.id !== message.id || !current.states.has(client)) return;
-			const expected = current.clear ? "cleared" : "playing";
-			if (message.status !== expected && message.status !== "error") return;
+			if (message.status !== current.expected && message.status !== "error") return;
 			const previous = current.states.get(client);
 			if (previous !== "pending" && !(previous === "playing" && message.status === "error")) return;
 			current.states.set(client, message.status);
@@ -95,7 +96,7 @@ export function createPlaybackChannel(socket) {
 			if (current?.controller === client) current = null;
 			if (current?.states.delete(client)) {
 				// 清屏按当前在线页统计，避免同一页反复重连被重复计数。
-				if (current.clear) current.total--;
+				if (current.expected === "cleared") current.total--;
 				else current.disconnected++;
 				report();
 			}
@@ -109,12 +110,20 @@ export function createPlaybackChannel(socket) {
 		const url = new URL(request.url, "http://localhost");
 		const msg = url.searchParams.get("msg") ?? "";
 		supersede();
-		const clear = msg === "" ? makeCommand(null) : null;
+		let command = msg === "" ? makeCommand(null) : null;
+		if (msg) {
+			try {
+				const phrase = JSON.parse(msg);
+				if (phrase?.announcementOnly === true) command = makeCommand(phrase);
+			} catch {
+				// 旧接口也允许透传非 JSON 消息。
+			}
+		}
 		let clientCount = 0;
 		for (const [client, supportsReports] of outputs) {
 			if (client.readyState !== WebSocket.OPEN) continue;
-			if (clear && supportsReports) send(client, clear);
-			else client.send(msg);
+			if (command && supportsReports) send(client, command);
+			else client.send(command ? "" : msg);
 			clientCount++;
 		}
 		response.setHeader("Cache-Control", "no-store");

@@ -83,8 +83,9 @@
 			gap: 0.1875em;
 		}
 
-		.playing > .status {
-				display: none !important;
+		.playing > .status,
+		.announcement > .status {
+			display: none !important;
 		}
 
 		#status-bar > .big-icon {
@@ -185,6 +186,7 @@
 			</div>
 			<video
 				id="video"
+				hidden
 				controls
 				disablepictureinpicture
 				playsinline
@@ -244,10 +246,10 @@
 			return pages;
 		}
 
-		function showPages(pages, desc, showVoters) {
+		function showPages(pages, desc, showVoters, onComplete = hideStatus) {
 			clearTimeout(pageTimer);
-			statusBarEl.classList.remove("hide", "emergency", "playing", "voter");
-			statusBarEl.classList.add(showVoters ? "voter" : "playing");
+			statusBarEl.classList.remove("hide", "emergency", "playing", "announcement", "voter");
+			statusBarEl.classList.add(showVoters ? "voter" : video.hidden ? "announcement" : "playing");
 			icon.textContent = showVoters ? "person" : "play_arrow";
 			state.textContent = showVoters ? "投票作者" : "正在播放";
 			description.textContent = desc;
@@ -275,8 +277,12 @@
 				if (showVoters) {
 					const { names, duration } = slides[index];
 					text.replaceChildren(...names);
-					const budget = Math.max(0, remainingSeconds() * 1000 - HIDE_DURATION_MS);
-					delay = duration * Math.min(1, budget / timeNeeded);
+					// 黑屏报幕没有视频时长限制，按实际行数完整展示每一页。
+					delay = duration;
+					if (!video.hidden) {
+						const budget = Math.max(0, remainingSeconds() * 1000 - HIDE_DURATION_MS);
+						delay *= Math.min(1, budget / timeNeeded);
+					}
 					timeNeeded -= duration;
 				} else {
 					text.innerText = pages[index];
@@ -284,7 +290,7 @@
 				}
 				pageTimer = setTimeout(() => {
 					if (index + 1 < pages.length) showPage(index + 1);
-					else hideStatus();
+					else onComplete();
 				}, delay);
 			}
 			showPage(0);
@@ -299,7 +305,7 @@
 			}
 			// 兼容旧接口的作品对象和空字符串。新版指令带有服务端分配的编号。
 			const tracked = Number.isSafeInteger(command?.id) && "phrase" in command;
-			const data = tracked ? command.phrase : command;
+			const data = tracked ? command.announcement ?? command.phrase : command;
 			if (data !== null && (typeof data?.text !== "string" || typeof data.description !== "string")) return;
 
 			// 切歌或清屏时，同时撤销上一部作品的播放回调、投票名单和翻页计时。
@@ -312,12 +318,27 @@
 			video.onerror = null;
 			hideStatus(true);
 			video.pause();
-			if (data === null) {
+			video.hidden = data === null || data.announcementOnly === true;
+			if (video.hidden) {
 				video.removeAttribute("src");
 				trackCaptions.removeAttribute("src");
 				video.load();
 				if (tracked && command.clearId) lastClearId = command.clearId;
+			}
+			if (data === null) {
 				acknowledge("cleared");
+				return;
+			}
+
+			const titles = data.text.match(/[\s\S]{1,140}/gu) || [""];
+			const pages = voterPages(typeof data.voter === "string" ? data.voter : "");
+			if (data.announcementOnly === true) {
+				showPages(titles, data.description, false, () => {
+					if (id !== playbackId) return;
+					if (pages.length) showPages(pages, "", true);
+					else hideStatus();
+				});
+				acknowledge("announced");
 				return;
 			}
 
@@ -347,7 +368,6 @@
 			if (id !== playbackId || failed) return;
 			acknowledge("playing");
 
-			const pages = voterPages(typeof data.voter === "string" ? data.voter : "");
 			if (pages.length) {
 				video.ontimeupdate = () => {
 					if (remainingSeconds() < pages.length * VOTER_PAGE_SECONDS) {
@@ -356,7 +376,7 @@
 					}
 				};
 			}
-			showPages(data.text.match(/[\s\S]{1,140}/gu) || [""], data.description, false);
+			showPages(titles, data.description, false);
 		}
 
 		let retryDelay = 1000;

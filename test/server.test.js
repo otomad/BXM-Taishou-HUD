@@ -143,6 +143,34 @@ test("同一控制页按点击顺序播放并清屏，忽略过期回执，区�
 	});
 });
 
+test("黑屏报幕只接受报幕回执，旧版和重连输出页只清屏", { timeout: 5000 }, async t => {
+	const { connect, host } = await playbackClients(t);
+	const control = connect("control");
+	await control.next();
+	const output = connect("output");
+	const legacy = new WebSocket(`ws://${host}/ws`);
+	t.after(() => legacy.terminate());
+	await Promise.all([once(output.client, "open"), once(legacy, "open")]);
+	const phrase = { text: "报幕", description: "BV2", announcementOnly: true };
+	const legacyMessage = once(legacy, "message");
+	control.send({ requestId: 1, phrase });
+	const command = await output.next();
+	assert.equal(command.phrase, null);
+	assert.deepEqual(command.announcement, phrase);
+	assert.equal((await legacyMessage)[0].toString(), "");
+	assert.equal((await control.next()).confirmed, 0);
+	output.send({ id: command.id, status: "cleared" });
+	output.send({ id: command.id, status: "playing" });
+	output.send({ id: command.id, status: "announced" });
+	assert.equal((await control.next()).confirmed, 1);
+	const late = connect("output");
+	assert.deepEqual(await late.next(), { id: command.id, phrase: null, clearId: command.clearId });
+	await fetch(`http://${host}/api/send?${new URLSearchParams({ msg: JSON.stringify(phrase) })}`);
+	const viaGet = await output.next();
+	assert.equal(viaGet.phrase, null);
+	assert.deepEqual(viaGet.announcement, phrase);
+});
+
 test("离线期间的清屏在重连后执行一次，不补播错过的视频", { timeout: 5000 }, async t => {
 	const { connect, host } = await playbackClients(t);
 	const control = connect("control");

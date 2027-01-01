@@ -6,13 +6,13 @@ import { runInNewContext } from "node:vm";
 const html = await readFile(new URL("../src/public/control.html", import.meta.url), "utf8");
 const [, script] = html.match(/<script type="module">([\s\S]*?)<\/script>/);
 
-async function createControl() {
+async function createControl(phrase = { text: "A", description: "BV1" }) {
 	const button = () => ({ addEventListener(event, handler) { this[event] = handler; } });
 	const elements = {
 		"send-btn": button(), "clear-btn": button(), time: {},
 		volume: { value: "0" },
 		feedback: { classList: { toggle() {} } },
-		phrases: { selectedOptions: [{}], value: "0", append() {} },
+		phrases: { selectedOptions: [{}], value: "0", append(option) { this.label = option.textContent; } },
 	};
 	const sockets = [];
 	const sent = [];
@@ -22,7 +22,7 @@ async function createControl() {
 		location: { protocol: "http:", host: "localhost:2333" },
 		fetch: async url => {
 			assert.equal(url, "/api/phrases");
-			return { ok: true, json: async () => [{ text: "A", description: "BV1" }] };
+			return { ok: true, json: async () => [phrase] };
 		},
 		WebSocket: class {
 			static OPEN = 1;
@@ -36,6 +36,7 @@ async function createControl() {
 	});
 	return {
 		sockets, sent,
+		label: elements.phrases.label,
 		play: elements["send-btn"].click,
 		clear: elements["clear-btn"].click,
 		feedback: () => elements.feedback.textContent,
@@ -47,6 +48,16 @@ async function createControl() {
 		},
 	};
 }
+
+test("控制页标明黑屏报幕，保留标记并单独显示报幕确认", async () => {
+	const ui = await createControl({ text: "A", description: "BV1", announcementOnly: true });
+	assert.match(ui.label, /【黑屏报幕】/);
+	ui.receive({ ready: true });
+	ui.play();
+	assert.equal(ui.sent[0].phrase.announcementOnly, true);
+	ui.receive({ requestId: 1, total: 1, confirmed: 1, failed: 0, disconnected: 0 });
+	assert.equal(ui.feedback(), "已开始报幕（1/1）");
+});
 
 test("播放与清屏共用有序连接，晚到的播放回执不覆盖清屏，重连不重发", async () => {
 	const ui = await createControl();
