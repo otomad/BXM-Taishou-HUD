@@ -1,15 +1,21 @@
-import path from 'path';
-import { resolve } from "path";
-import { readdirSync } from "fs";
+import path from "node:path";
+import { readdir } from "node:fs/promises";
 import { useDirname, fileStats, isFileExist, readFile, readFileSlice } from "../utils/file.js";
-import { extname } from "path"
 
-export default async function handleStaticPages(request, response) {
+const { __dirname } = useDirname(import.meta.url);
+const defaultPublicDir = path.resolve(__dirname, "../public");
+
+export default async function handleStaticPages(request, response, publicDir = defaultPublicDir) {
 	if (request.method === "GET") {
-		let { url } = request;
-		url = url.replace(/^\//, "");
+		let url = request.url.split("?", 1)[0].replace(/^\//, "");
 		url ||= "index";
-		url = decodeURIComponent(url);
+		try {
+			url = decodeURIComponent(url);
+		} catch {
+			response.writeHead(400);
+			response.end();
+			return true;
+		}
 
 		const ext = (contentType, encoding) => ({ contentType, encoding });
 		const extensions = {
@@ -20,33 +26,35 @@ export default async function handleStaticPages(request, response) {
 			vtt: ext("text/vtt", "utf-8"),
 			srt: ext("text/plain", "utf-8"),
 		}
-		let extension = extname(url).replace(/^\./, "");
+		let extension = path.extname(url).replace(/^\./, "");
 		if (!extension || !extensions.hasOwnProperty(extension)) {
 			extension = "html";
 			url += ".html";
 		}
 
-		// FIXME: This is really bad
-		if (path.normalize(url).startsWith(path.join('videos', path.sep)) && ['mp4', 'vtt', 'srt'].includes(extension)) {
-			const fn = path.basename(url);
-			const m = fn.match(/\[BV.*\]/)?.[0];
-			
-			if (m) {
-				const { __dirname } = useDirname(import.meta.url);
-				const match = readdirSync(resolve(__dirname, "../public", 'videos/')).find(f => f.includes(m) && f.endsWith(extension));
-				if (match)
-					url = path.join('videos/', match); 
+		// 只匹配文件名末尾的 [BV号].扩展名，避免把标题中的 BV 号当成视频编号。
+		const suffix = url.startsWith("videos/") && url.match(/\[BV[0-9A-Za-z]+\]\.(?:mp4|vtt|srt)$/)?.[0];
+		if (suffix) {
+			let files;
+			try {
+				files = await readdir(path.join(publicDir, "videos"));
+			} catch (error) {
+				if (error.code === "ENOENT") return false;
+				throw error;
 			}
+			const match = files.find(file => file.endsWith(suffix));
+			if (!match) return false;
+			url = path.join("videos", match);
 		}
 
 		let { contentType, encoding } = extensions[extension];
 		contentType ||= "application/octet-stream";
 
-		const isExist = await isFileExist(import.meta.url, "../public", url);
+		const isExist = await isFileExist(import.meta.url, publicDir, url);
 		if (!isExist) return false;
 
-        const stat = await fileStats(import.meta.url, "../public", url);
-        if (!stat) return false;
+        const stat = await fileStats(import.meta.url, publicDir, url);
+        if (!stat.isFile()) return false;
 
         const fileSize = stat.size;
         const range = request.headers.range;
@@ -64,7 +72,7 @@ export default async function handleStaticPages(request, response) {
                 "Content-Type": contentType,
             });
 
-            const buffer = await readFileSlice(import.meta.url, start, end, "../public", url);
+            const buffer = await readFileSlice(import.meta.url, start, end, publicDir, url);
             response.end(buffer);
             return true;
         }
@@ -74,7 +82,7 @@ export default async function handleStaticPages(request, response) {
                 "Content-Type": contentType,
                 "Accept-Ranges": "bytes",
             });
-			const buffer = await readFile(import.meta.url, encoding, "../public", url);
+			const buffer = await readFile(import.meta.url, encoding, publicDir, url);
 			response.end(buffer);
 			return true;
 		}

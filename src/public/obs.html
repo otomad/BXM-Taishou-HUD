@@ -184,7 +184,6 @@
 				<i class="icon big-icon">play_circle</i>
 			</div>
 			<video
-				src="/"
 				id="video"
 				controls
 				disablepictureinpicture
@@ -196,7 +195,6 @@
 					id="track-captions"
 					default
 					kind="captions"
-					src="/"
 				/>
 			</video>
 		</div>
@@ -247,8 +245,12 @@
 				}
 				const data = JSON.parse(response);
 
-				video.src = `/videos/${data.text} [${data.description}].mp4`;
-				trackCaptions.src = `/videos/${data.text} [${data.description}].vtt`;
+				// 按 BV 号匹配本地文件。普通注释仍按完整文件名查找。
+				const mediaName = /^BV[0-9A-Za-z]+$/.test(data.description)
+					? `[${data.description}]`
+					: encodeURIComponent(`${data.text} [${data.description}]`);
+				video.src = `/videos/${mediaName}.mp4`;
+				trackCaptions.src = `/videos/${mediaName}.vtt`;
 				video.volume = data.volume;
 				try {
 					await video.play();
