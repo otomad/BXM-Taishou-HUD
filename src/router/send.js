@@ -51,8 +51,32 @@ export function createPlaybackChannel(socket) {
 		if (!previous || previous === client) broadcastProgress(positions.values().next().value);
 	}
 
-	function transport({ id, action, position }) {
-		if (!current || current.id !== id || !current.positions.size) return;
+	function syncVolume(source) {
+		// 只通知其他控制台，避免回传的旧音量把正在拖动的滑块拉回去。
+		for (const client of controllers) {
+			if (client !== source) send(client, { type: "volume", volume: current.volume });
+		}
+	}
+
+	function transport(controller, { id, requestId, action, position, volume }) {
+		if (!current || current.expected !== "playing") return;
+		if (action === "volume") {
+			const ownRequest = id === undefined && current.controller === controller && current.requestId === requestId;
+			if (id !== current.id && !ownRequest) return;
+			if (!Number.isFinite(volume) || volume < 0 || volume > 1) return;
+			let delivered = false;
+			for (const [client, state] of current.states) {
+				if (!outputs.get(client) || (state !== "playing" && state !== "pending")) continue;
+				send(client, { type: "transport", id: current.id, action, volume });
+				delivered = true;
+			}
+			if (delivered) {
+				current.volume = volume;
+				syncVolume(controller);
+			}
+			return;
+		}
+		if (current.id !== id || !current.positions.size) return;
 		if (!["pause", "resume", "seek"].includes(action)) return;
 		if (action === "seek" && (!Number.isFinite(position) || position < 0)) return;
 		for (const [client, state] of current.states) {
@@ -85,6 +109,10 @@ export function createPlaybackChannel(socket) {
 			id: command.id, controller, requestId, expected, states, total: states.size, disconnected: 0,
 			title: phrase?.text, positions: new Map(),
 		};
+		if (states.size && expected === "playing" && Number.isFinite(phrase.volume)) {
+			current.volume = Math.min(1, Math.max(0, phrase.volume));
+			syncVolume(controller);
+		}
 		report();
 		if (!states.size && expected !== "cleared") current = null;
 	}
@@ -95,7 +123,7 @@ export function createPlaybackChannel(socket) {
 		client.on("error", error => console.error("WebSocket 连接异常", error.message));
 		if (role === "control") {
 			controllers.add(client);
-			send(client, { ready: true });
+			send(client, { ready: true, volume: current?.states.size ? current.volume : undefined });
 			const progress = current?.positions.values().next().value;
 			if (progress) send(client, progress);
 		} else outputs.set(client, role === "output");
@@ -118,7 +146,7 @@ export function createPlaybackChannel(socket) {
 			}
 			if (!message) return;
 			if (role === "control") {
-				if (message.type === "transport") transport(message);
+				if (message.type === "transport") transport(client, message);
 				else dispatch(client, message);
 				return;
 			}

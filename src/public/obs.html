@@ -359,6 +359,24 @@
 			video.src = `/videos/${mediaName}.mp4`;
 			trackCaptions.src = `/videos/${mediaName}.vtt`;
 			video.volume = Number.isFinite(data.volume) ? Math.min(1, Math.max(0, data.volume)) : 1;
+			// play() 等待缓冲时也要接收音量，避免起播瞬间使用调节前的音量。
+			if (tracked) {
+				transport = message => {
+					if (message.id !== command.id || id !== playbackId || failed) return;
+					if (message.action === "volume" && Number.isFinite(message.volume)) {
+						video.volume = Math.min(1, Math.max(0, message.volume));
+					}
+					if (message.action === "pause") video.pause();
+					if (message.action === "resume") {
+						video.play().catch(error => {
+							if (error.name !== "AbortError" || !video.paused) playbackFailed(error);
+						});
+					}
+					if (message.action === "seek" && Number.isFinite(message.position) && Number.isFinite(video.duration)) {
+						video.currentTime = Math.max(0, Math.min(message.position, video.duration));
+					}
+				};
+			}
 			try {
 				await video.play();
 			} catch (error) {
@@ -387,18 +405,6 @@
 			}
 			if (tracked || pages.length) video.ontimeupdate = updateTime;
 			if (tracked) {
-				transport = message => {
-					if (message.id !== command.id || id !== playbackId || failed) return;
-					if (message.action === "pause") video.pause();
-					if (message.action === "resume") {
-						video.play().catch(error => {
-							if (error.name !== "AbortError" || !video.paused) playbackFailed(error);
-						});
-					}
-					if (message.action === "seek" && Number.isFinite(message.position) && Number.isFinite(video.duration)) {
-						video.currentTime = Math.max(0, Math.min(message.position, video.duration));
-					}
-				};
 				video.onpause = () => {
 					if (pendingPage?.due != null && video.paused) {
 						clearTimeout(pageTimer);

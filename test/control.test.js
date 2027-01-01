@@ -67,7 +67,11 @@ test("筛选、方向键和待发送作品不会改变当前输出，隐藏选�
 	next.click();
 	phrases.keydown({ key: "ArrowDown", preventDefault() {} });
 	assert.equal(selected.textContent, "作品二");
-	assert.equal(volume.disabled, true);
+	assert.equal(volume.disabled, false);
+	volume.value = "37";
+	volume.input();
+	assert.deepEqual(ui.sent.pop(), { type: "transport", id: 1, action: "volume", volume: 0.37 });
+	assert.equal(ui.elements.percent.textContent, "37%");
 	filter.value = "video";
 	filter.change();
 	assert.equal(ui.elements.count.textContent, 2);
@@ -85,6 +89,30 @@ test("筛选、方向键和待发送作品不会改变当前输出，隐藏选�
 	assert.equal(ui.elements.empty.hidden, false);
 	assert.equal(ui.elements["now-playing"].textContent, "作品三");
 	assert.equal(ui.sent.length, 0);
+});
+
+test("音量拖动立即生效，起播前可调节，其他控制页同步后下一条沿用", async () => {
+	const ui = await createControl();
+	const { volume, percent } = ui.elements;
+	ui.receive({ ready: true, volume: 0.45 });
+	assert.equal(volume.value, "45");
+	volume.value = "55";
+	volume.input();
+	assert.equal(ui.sent.length, 0);
+	ui.play();
+	assert.equal(ui.sent[0].phrase.volume, 0.55);
+	volume.value = "0";
+	volume.input();
+	assert.deepEqual(ui.sent[1], { type: "transport", requestId: 1, action: "volume", volume: 0 });
+	ui.receive({ type: "progress", id: 7, title: "A", position: 12, duration: 90, paused: true });
+	volume.value = "100";
+	volume.input();
+	assert.deepEqual(ui.sent[2], { type: "transport", id: 7, action: "volume", volume: 1 });
+	ui.receive({ type: "volume", volume: 0.29 });
+	assert.equal(percent.textContent, "29%");
+	assert.equal(ui.sent.length, 3);
+	ui.play();
+	assert.equal(ui.sent[3].phrase.volume, 0.29);
 });
 
 test("时间轴显示实际进度，拖动预览不被刷新覆盖，松手后只定位一次", async () => {

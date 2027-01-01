@@ -85,6 +85,32 @@ test("输出页无原生控件，定位和暂停只影响当前视频，片尾�
 	assert.equal(timers.size, 0);
 });
 
+test("调音只修改当前视频音量，加载、暂停和静音期间不重播或跳转", async () => {
+	const { elements: { video }, timers, send } = createPlayer();
+	const phrase = { text: "A", description: "BV1", volume: 0.8 };
+	let finish;
+	video.play = () => new Promise(resolve => { finish = resolve; });
+	const pending = send({ id: 1, phrase });
+	const adjust = volume => send({ type: "transport", id: 1, action: "volume", volume });
+	await adjust(0.3);
+	assert.equal(video.volume, 0.3);
+	finish();
+	await pending;
+	const [timer] = timers.keys();
+	video.currentTime = 12;
+	video.play = video.pause = video.load = () => assert.fail("调音不应改变播放状态");
+	await adjust(0);
+	assert.equal(video.volume, 0);
+	video.paused = true;
+	await adjust(0.5);
+	await adjust("invalid");
+	await send({ type: "transport", id: 2, action: "volume", volume: 1 });
+	assert.equal(video.volume, 0.5);
+	assert.equal(video.currentTime, 12);
+	assert.equal(video.paused, true);
+	assert.ok(timers.has(timer));
+});
+
 test("切歌后只显示当前作品的投票人，清屏撤销翻页计时", async () => {
 	const { send, elements, timers, classes } = createPlayer();
 	const { video, status } = elements;

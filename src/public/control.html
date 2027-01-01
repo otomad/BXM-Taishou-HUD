@@ -442,9 +442,9 @@
 						<input type="range" id="seek" aria-label="播放进度" min="0" max="1" value="0" step="0.1" disabled>
 						<span id="duration">0:00</span>
 					</div>
-					<label class="volume flex" title="发送音量（下次发送时生效）">
+					<label class="volume flex" title="实时调整播放音量，下一条沿用">
 						<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z M16 9q3 3 0 6M19 6q5 6 0 12"/></svg>
-						<input type="range" id="volume" aria-label="发送音量" max="100" min="0" value="100">
+						<input type="range" id="volume" aria-label="播放音量" max="100" min="0" value="100">
 						<output id="percent" for="volume">100%</output>
 					</label>
 				</div>
@@ -524,11 +524,15 @@
 			slider.style.setProperty("--fill", 100 * slider.value / slider.max + "%");
 		}
 
-		function updateVolume() {
+		function updateVolume(level) {
+			if (Number.isFinite(level)) volume.value = String(Math.round(level * 100));
 			byId("percent").textContent = volume.value + "%";
 			paintRange(volume);
 		}
-		volume.addEventListener("input", updateVolume);
+		volume.addEventListener("input", () => {
+			updateVolume();
+			if (playback || action === "播放") transport("volume", { volume: Number(volume.value) / 100 });
+		});
 		updateVolume();
 
 		function select(index, scroll = true) {
@@ -550,7 +554,7 @@
 			byId("selected-meta").textContent = metadata(phrase);
 			byId("send-label").textContent = phrase?.announcementOnly ? "发送报幕" : "发送";
 			sendButton.disabled = !phrase;
-			volume.disabled = !!phrase?.announcementOnly;
+			volume.disabled = !playback && !!phrase?.announcementOnly;
 		}
 
 		function filterRows() {
@@ -627,6 +631,7 @@
 
 		function showProgress(info) {
 			playback = info?.id ? info : null;
+			volume.disabled = !playback && !!phrases[selected]?.announcementOnly;
 			if (draggingId !== playback?.id) draggingId = null;
 			togglePlay.disabled = seek.disabled = !playback;
 			togglePlay.textContent = playback?.ended ? "重播" : playback?.paused ? "继续" : "暂停";
@@ -642,9 +647,11 @@
 			}
 		}
 
-		function transport(action, position) {
-			if (!playback || connection?.readyState !== WebSocket.OPEN) return;
-			connection.send(JSON.stringify({ type: "transport", id: playback.id, action, position }));
+		function transport(action, options) {
+			if (connection?.readyState !== WebSocket.OPEN) return;
+			// 视频加载期间还没有进度回传，用刚刚发送的请求编号定位本次播放。
+			const target = playback ? { id: playback.id } : { requestId: commandId };
+			connection.send(JSON.stringify({ type: "transport", ...target, action, ...options }));
 		}
 
 		togglePlay.addEventListener("click", () => {
@@ -657,7 +664,7 @@
 			elapsed.textContent = formatTime(Number(seek.value));
 		});
 		seek.addEventListener("change", () => {
-			if (playback && draggingId === playback.id) transport("seek", Number(seek.value));
+			if (playback && draggingId === playback.id) transport("seek", { position: Number(seek.value) });
 			draggingId = null;
 		});
 		seek.addEventListener("pointercancel", () => {
@@ -721,10 +728,13 @@
 				if (result.ready) {
 					clearTimeout(handshake);
 					connection = socket;
+					updateVolume(result.volume);
 					byId("connection").textContent = "服务已连接";
 					byId("connection").classList.add("online");
 					retryDelay = 1000;
 					report("控制台已连接");
+				} else if (result.type === "volume") {
+					updateVolume(result.volume);
 				} else if (result.type === "progress") {
 					showProgress(result);
 				} else {

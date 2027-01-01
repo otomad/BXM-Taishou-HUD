@@ -188,6 +188,37 @@ test("时间轴跟随一个输出页，控制所有已起播输出，刷新可�
 	assert.equal((await b.next()).action, "pause");
 });
 
+test("调音同步到正在播放和缓冲的输出页，控制台刷新保留静音，忽略过期与越界指令", { timeout: 5000 }, async t => {
+	const { connect } = await playbackClients(t);
+	const control = connect("control");
+	await control.next();
+	const a = connect("output"), b = connect("output");
+	await Promise.all([once(a.client, "open"), once(b.client, "open")]);
+	const phrase = { text: "A", description: "BV1", volume: 0.8 };
+	control.send({ requestId: 1, phrase });
+	const { id } = await a.next();
+	await b.next();
+	await control.next();
+	const change = { type: "transport", action: "volume" };
+	control.send({ ...change, requestId: 1, volume: 0.35 });
+	for (const out of [a, b]) assert.deepEqual(await out.next(), { ...change, id, volume: 0.35 });
+	a.send({ id, status: "playing" });
+	await control.next();
+	const second = connect("control");
+	assert.equal((await second.next()).volume, 0.35);
+	for (const volume of [null, "0", -1, 2]) control.send({ ...change, id, volume });
+	control.send({ ...change, id, volume: 0 });
+	for (const out of [a, b]) assert.deepEqual(await out.next(), { ...change, id, volume: 0 });
+	assert.deepEqual(await second.next(), { type: "volume", volume: 0 });
+	assert.equal((await connect("control").next()).volume, 0);
+	control.send({ requestId: 2, phrase });
+	const next = await a.next();
+	control.send({ ...change, id, volume: 0.2 });
+	control.send({ ...change, requestId: 1, volume: 0.4 });
+	control.send({ ...change, id: next.id, volume: 1 });
+	assert.deepEqual(await a.next(), { ...change, id: next.id, volume: 1 });
+});
+
 test("黑屏报幕只接受报幕回执，旧版和重连输出页只清屏", { timeout: 5000 }, async t => {
 	const { connect, host } = await playbackClients(t);
 	const control = connect("control");
