@@ -8,6 +8,7 @@ function send(client, data) {
 // 播放指令不补发。清屏独立保留，断线期间即使切了歌，也要停止旧画面。
 export function createPlaybackChannel(socket) {
 	const outputs = new Map();
+	const controllers = new Set();
 	let nextId = 0;
 	let current;
 	let lastClear;
@@ -27,11 +28,41 @@ export function createPlaybackChannel(socket) {
 			if (state === "error") failed++;
 			if (state === current.expected) confirmed++;
 		}
-		send(controller, { requestId, total, confirmed, failed, disconnected });
+		if (controller) send(controller, { requestId, total, confirmed, failed, disconnected });
+	}
+
+	function broadcastProgress(progress) {
+		for (const client of controllers) send(client, progress ?? { type: "progress", id: null });
+	}
+
+	// 多个输出页只显示一个时间轴。主输出退出时切到下一个已经起播的输出页。
+	function updateProgress(client, message) {
+		const { positions } = current;
+		const previous = positions.keys().next().value;
+		if (message) {
+			const { position, duration, paused, ended } = message;
+			if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position) ||
+				position < 0 || typeof paused !== "boolean" || typeof ended !== "boolean") return;
+			positions.set(client, {
+				type: "progress", id: current.id, title: current.title,
+				position: Math.min(position, duration), duration, paused, ended,
+			});
+		} else if (!positions.delete(client)) return;
+		if (!previous || previous === client) broadcastProgress(positions.values().next().value);
+	}
+
+	function transport({ id, action, position }) {
+		if (!current || current.id !== id || !current.positions.size) return;
+		if (!["pause", "resume", "seek"].includes(action)) return;
+		if (action === "seek" && (!Number.isFinite(position) || position < 0)) return;
+		for (const [client, state] of current.states) {
+			if (state === "playing") send(client, { type: "transport", id, action, position });
+		}
 	}
 
 	function supersede(controller) {
-		if (current && current.controller !== controller)
+		if (current?.positions.size) broadcastProgress(null);
+		if (current?.controller && current.controller !== controller)
 			send(current.controller, { requestId: current.requestId, superseded: true });
 		current = null;
 	}
@@ -50,7 +81,10 @@ export function createPlaybackChannel(socket) {
 			else client.send(command.phrase === null ? "" : JSON.stringify(phrase));
 		}
 		const expected = phrase === null ? "cleared" : command.announcement ? "announced" : "playing";
-		current = { id: command.id, controller, requestId, expected, states, total: states.size, disconnected: 0 };
+		current = {
+			id: command.id, controller, requestId, expected, states, total: states.size, disconnected: 0,
+			title: phrase?.text, positions: new Map(),
+		};
 		report();
 		if (!states.size && expected !== "cleared") current = null;
 	}
@@ -59,8 +93,12 @@ export function createPlaybackChannel(socket) {
 		const params = new URL(request.url, "http://localhost").searchParams;
 		const role = params.get("role");
 		client.on("error", error => console.error("WebSocket 连接异常", error.message));
-		if (role === "control") send(client, { ready: true });
-		else outputs.set(client, role === "output");
+		if (role === "control") {
+			controllers.add(client);
+			send(client, { ready: true });
+			const progress = current?.positions.values().next().value;
+			if (progress) send(client, progress);
+		} else outputs.set(client, role === "output");
 		if (role === "output" && lastClear) {
 			const cleared = params.get("cleared") === lastClear.clearId;
 			if (current?.id === lastClear.id && current.expected === "cleared") {
@@ -80,21 +118,29 @@ export function createPlaybackChannel(socket) {
 			}
 			if (!message) return;
 			if (role === "control") {
-				dispatch(client, message);
+				if (message.type === "transport") transport(message);
+				else dispatch(client, message);
 				return;
 			}
 			if (!current || current.id !== message.id || !current.states.has(client)) return;
+			if (message.type === "progress") {
+				if (current.states.get(client) === "playing") updateProgress(client, message);
+				return;
+			}
 			if (message.status !== current.expected && message.status !== "error") return;
 			const previous = current.states.get(client);
 			if (previous !== "pending" && !(previous === "playing" && message.status === "error")) return;
 			current.states.set(client, message.status);
+			if (message.status === "error") updateProgress(client, null);
 			report();
 		});
 
 		client.on("close", () => {
 			outputs.delete(client);
-			if (current?.controller === client) current = null;
+			controllers.delete(client);
+			if (current?.controller === client) current.controller = null;
 			if (current?.states.delete(client)) {
+				updateProgress(client, null);
 				// 清屏按当前在线页统计，避免同一页反复重连被重复计数。
 				if (current.expected === "cleared") current.total--;
 				else current.disconnected++;

@@ -143,6 +143,51 @@ test("同一控制页按点击顺序播放并清屏，忽略过期回执，区�
 	});
 });
 
+test("时间轴跟随一个输出页，控制所有已起播输出，刷新可接管，切歌后忽略旧操作", { timeout: 5000 }, async t => {
+	const { connect } = await playbackClients(t);
+	const control = connect("control");
+	await control.next();
+	const a = connect("output"), b = connect("output");
+	await Promise.all([once(a.client, "open"), once(b.client, "open")]);
+	const phrase = { text: "A", description: "BV1" };
+	control.send({ requestId: 1, phrase });
+	const { id } = await a.next();
+	await b.next();
+	await control.next();
+	const progress = { type: "progress", id, position: 12, duration: 90, paused: false, ended: false };
+	a.send(progress);
+	a.send({ id, status: "playing" });
+	assert.equal((await control.next()).confirmed, 1);
+	a.send(progress);
+	assert.deepEqual(await control.next(), { ...progress, title: "A" });
+	b.send({ id, status: "playing" });
+	assert.equal((await control.next()).confirmed, 2);
+	b.send({ ...progress, position: 10 });
+	const refreshed = connect("control");
+	await refreshed.next();
+	assert.equal((await refreshed.next()).position, 12);
+	const seek = { type: "transport", id, action: "seek", position: 40 };
+	refreshed.send({ ...seek, position: -1 });
+	refreshed.send(seek);
+	assert.deepEqual(await a.next(), seek);
+	assert.deepEqual(await b.next(), seek);
+	a.client.close();
+	assert.equal((await refreshed.next()).position, 10);
+	refreshed.send({ requestId: 1, phrase: { ...phrase, text: "B" } });
+	assert.deepEqual(await refreshed.next(), { type: "progress", id: null });
+	const next = await b.next();
+	assert.notEqual(next.id, id);
+	await refreshed.next();
+	b.send({ id: next.id, status: "playing" });
+	await refreshed.next();
+	b.send(progress);
+	b.send({ ...progress, id: next.id });
+	assert.equal((await refreshed.next()).title, "B");
+	refreshed.send(seek);
+	refreshed.send({ ...seek, id: next.id, action: "pause" });
+	assert.equal((await b.next()).action, "pause");
+});
+
 test("黑屏报幕只接受报幕回执，旧版和重连输出页只清屏", { timeout: 5000 }, async t => {
 	const { connect, host } = await playbackClients(t);
 	const control = connect("control");

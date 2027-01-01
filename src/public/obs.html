@@ -150,23 +150,6 @@
 			background-color: black;
 		}
 
-		video::-webkit-media-controls-panel {
-			justify-content: flex-start;
-			background: linear-gradient(to top, rgba(0, 0, 0, 0) 80%, rgba(0, 0, 0, 0.4) 100%);
-		}
-
-		video::-webkit-media-controls-panel {
-			padding-top: 4px;
-		}
-
-		video::-webkit-media-controls-timeline {
-			padding-bottom: 0;
-		}
-
-		video::-webkit-media-controls-fullscreen-button {
-			display: none;
-		}
-
 		video::-webkit-media-text-track-display {
 			top: unset !important;
 			bottom: 9% !important;
@@ -187,10 +170,9 @@
 			<video
 				id="video"
 				hidden
-				controls
 				disablepictureinpicture
+				disableremoteplayback
 				playsinline
-				controlslist="nofullscreen nodownload noremoteplayback"
 				poster="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 			>
 				<track
@@ -217,6 +199,8 @@
 
 		let playbackId = 0;
 		let pageTimer;
+		let pendingPage;
+		let transport;
 		let lastClearId;
 
 		function remainingSeconds() {
@@ -225,8 +209,17 @@
 
 		function hideStatus(emergency = false) {
 			clearTimeout(pageTimer);
+			pendingPage = null;
 			statusBarEl.classList.add("hide");
 			if (emergency) statusBarEl.classList.add("emergency");
+		}
+
+		function schedulePage(next, delay) {
+			clearTimeout(pageTimer);
+			pendingPage = { next, delay };
+			if (!video.hidden && video.paused) return;
+			pendingPage.due = Date.now() + delay;
+			pageTimer = setTimeout(next, delay);
 		}
 
 		function voterPages(voter) {
@@ -288,7 +281,7 @@
 					text.innerText = pages[index];
 					delay = readingTime();
 				}
-				pageTimer = setTimeout(() => {
+				schedulePage(() => {
 					if (index + 1 < pages.length) showPage(index + 1);
 					else onComplete();
 				}, delay);
@@ -303,6 +296,10 @@
 			} catch {
 				return;
 			}
+			if (command?.type === "transport") {
+				transport?.(command);
+				return;
+			}
 			// 兼容旧接口的作品对象和空字符串。新版指令带有服务端分配的编号。
 			const tracked = Number.isSafeInteger(command?.id) && "phrase" in command;
 			const data = tracked ? command.announcement ?? command.phrase : command;
@@ -314,6 +311,8 @@
 				if (tracked && id === playbackId && socket.readyState === WebSocket.OPEN)
 					socket.send(JSON.stringify({ id: command.id, status }));
 			}
+			transport = null;
+			video.onpause = video.onplaying = video.onseeked = video.onended = null;
 			video.ontimeupdate = null;
 			video.onerror = null;
 			hideStatus(true);
@@ -350,6 +349,7 @@
 			function playbackFailed(error) {
 				if (id !== playbackId || failed) return;
 				failed = true;
+				transport = null;
 				video.ontimeupdate = null;
 				hideStatus(true);
 				console.error("视频播放失败", data.description, error);
@@ -368,13 +368,60 @@
 			if (id !== playbackId || failed) return;
 			acknowledge("playing");
 
-			if (pages.length) {
-				video.ontimeupdate = () => {
-					if (remainingSeconds() < pages.length * VOTER_PAGE_SECONDS) {
-						video.ontimeupdate = null;
-						showPages(pages, "", true);
+			let votersShown = false;
+			function progress() {
+				if (!tracked || id !== playbackId || failed || socket.readyState !== WebSocket.OPEN ||
+					!Number.isFinite(video.duration) || video.duration <= 0) return;
+				socket.send(JSON.stringify({
+					type: "progress", id: command.id, position: video.currentTime,
+					duration: video.duration, paused: video.paused, ended: video.ended,
+				}));
+			}
+			function updateTime() {
+				progress();
+				if (!votersShown && pages.length && !video.ended && remainingSeconds() < pages.length * VOTER_PAGE_SECONDS) {
+					votersShown = true;
+					if (!tracked) video.ontimeupdate = null;
+					showPages(pages, "", true);
+				}
+			}
+			if (tracked || pages.length) video.ontimeupdate = updateTime;
+			if (tracked) {
+				transport = message => {
+					if (message.id !== command.id || id !== playbackId || failed) return;
+					if (message.action === "pause") video.pause();
+					if (message.action === "resume") {
+						video.play().catch(error => {
+							if (error.name !== "AbortError" || !video.paused) playbackFailed(error);
+						});
+					}
+					if (message.action === "seek" && Number.isFinite(message.position) && Number.isFinite(video.duration)) {
+						video.currentTime = Math.max(0, Math.min(message.position, video.duration));
 					}
 				};
+				video.onpause = () => {
+					if (pendingPage?.due != null && video.paused) {
+						clearTimeout(pageTimer);
+						pendingPage.delay = Math.max(0, pendingPage.due - Date.now());
+						delete pendingPage.due;
+					}
+					progress();
+				};
+				video.onplaying = () => {
+					if (pendingPage && pendingPage.due == null) schedulePage(pendingPage.next, pendingPage.delay);
+					progress();
+				};
+				video.onseeked = () => {
+					hideStatus(true);
+					votersShown = false;
+					if (video.currentTime < 0.5) showPages(titles, data.description, false);
+					updateTime();
+				};
+				video.onended = () => {
+					hideStatus();
+					progress();
+				};
+				progress();
 			}
 			showPages(titles, data.description, false);
 		}

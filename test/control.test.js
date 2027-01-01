@@ -7,22 +7,28 @@ const html = await readFile(new URL("../src/public/control.html", import.meta.ur
 const [, script] = html.match(/<script type="module">([\s\S]*?)<\/script>/);
 
 async function createControl(phrase = { text: "A", description: "BV1" }) {
-	const button = () => ({ addEventListener(event, handler) { this[event] = handler; } });
-	const elements = {
-		"send-btn": button(), "clear-btn": button(), time: {},
-		volume: { value: "0" },
-		feedback: { classList: { toggle() {} } },
-		phrases: { selectedOptions: [{}], value: "0", append(option) { this.label = option.textContent; } },
-	};
+	const element = () => ({
+		value: "", children: [], classList: { toggle() {}, add() {}, remove() {} },
+		style: { setProperty() {} },
+		addEventListener(event, handler) { this[event] = handler; },
+		setAttribute(key, value) { this[key] = value; },
+		removeAttribute(key) { delete this[key]; },
+		append(child) { this.children.push(child); },
+		focus() {}, scrollIntoView() {},
+	});
+	const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, element()]));
+	elements.filter.value = "all";
+	elements.volume.value = "0";
+	elements.volume.max = "100";
 	const sockets = [];
 	const sent = [];
 	const timers = new Map();
 	await runInNewContext(`(async () => { ${script} })()`, {
-		document: { getElementById: id => elements[id], createElement: () => ({}) },
+		document: { getElementById: id => elements[id], createElement: element },
 		location: { protocol: "http:", host: "localhost:2333" },
 		fetch: async url => {
 			assert.equal(url, "/api/phrases");
-			return { ok: true, json: async () => [phrase] };
+			return { ok: true, json: async () => [phrase].flat() };
 		},
 		WebSocket: class {
 			static OPEN = 1;
@@ -35,9 +41,8 @@ async function createControl(phrase = { text: "A", description: "BV1" }) {
 		clearTimeout(fn) { timers.delete(fn); },
 	});
 	return {
-		sockets, sent,
-		label: elements.phrases.label,
-		play: elements["send-btn"].click,
+		sockets, sent, elements,
+		play() { elements.phrases.children[0].click(); elements["send-btn"].click(); },
 		clear: elements["clear-btn"].click,
 		feedback: () => elements.feedback.textContent,
 		receive: result => sockets.at(-1).onmessage({ data: JSON.stringify(result) }),
@@ -49,14 +54,81 @@ async function createControl(phrase = { text: "A", description: "BV1" }) {
 	};
 }
 
+test("筛选、方向键和待发送作品不会改变当前输出，隐藏选中项后不能误发", async () => {
+	const ui = await createControl([
+		{ text: "作品一", description: "BV1" },
+		{ text: "作品二", description: "BV2", announcementOnly: true },
+		{ text: "作品三", description: "BV3" },
+	]);
+	const { phrases, filter, search, next, previous, selected, volume } = ui.elements;
+	ui.receive({ ready: true });
+	ui.receive({ type: "progress", id: 1, title: "作品三", position: 5, duration: 30, paused: false });
+	assert.equal(ui.elements["send-btn"].disabled, true);
+	next.click();
+	phrases.keydown({ key: "ArrowDown", preventDefault() {} });
+	assert.equal(selected.textContent, "作品二");
+	assert.equal(volume.disabled, true);
+	filter.value = "video";
+	filter.change();
+	assert.equal(ui.elements.count.textContent, 2);
+	assert.ok(ui.elements["send-btn"].disabled);
+	next.click();
+	next.click();
+	assert.equal(selected.textContent, "作品三");
+	previous.click();
+	assert.equal(selected.textContent, "作品一");
+	search.value = "bv3";
+	search.input();
+	assert.equal(ui.elements.count.textContent, 1);
+	search.value = "不存在";
+	search.input();
+	assert.equal(ui.elements.empty.hidden, false);
+	assert.equal(ui.elements["now-playing"].textContent, "作品三");
+	assert.equal(ui.sent.length, 0);
+});
+
+test("时间轴显示实际进度，拖动预览不被刷新覆盖，松手后只定位一次", async () => {
+	const ui = await createControl();
+	const { seek, elapsed, duration, "toggle-play": toggle } = ui.elements;
+	ui.receive({ ready: true });
+	const info = { type: "progress", id: 3, title: "A", position: 12, duration: 3650, paused: false, ended: false };
+	ui.receive(info);
+	assert.equal(elapsed.textContent, "0:12");
+	assert.equal(duration.textContent, "1:00:50");
+	seek.value = "70";
+	seek.input();
+	ui.receive({ ...info, position: 13 });
+	assert.equal(elapsed.textContent, "1:10");
+	assert.equal(ui.sent.length, 0);
+	seek.change();
+	toggle.click();
+	ui.receive({ ...info, paused: true });
+	assert.equal(toggle.textContent, "继续");
+	toggle.click();
+	assert.deepEqual(ui.sent, [
+		{ type: "transport", id: 3, action: "seek", position: 70 },
+		{ type: "transport", id: 3, action: "pause" },
+		{ type: "transport", id: 3, action: "resume" },
+	]);
+	seek.input();
+	ui.receive({ ...info, id: 4 });
+	seek.change();
+	assert.equal(ui.sent.length, 3);
+	ui.receive({ type: "progress", id: null });
+	assert.ok(seek.disabled && toggle.disabled);
+	assert.equal(elapsed.textContent, "0:00");
+});
+
 test("控制页标明黑屏报幕，保留标记并单独显示报幕确认", async () => {
 	const ui = await createControl({ text: "A", description: "BV1", announcementOnly: true });
-	assert.match(ui.label, /【黑屏报幕】/);
+	assert.match(ui.elements.phrases.children[0].title, /黑屏报幕/);
 	ui.receive({ ready: true });
 	ui.play();
 	assert.equal(ui.sent[0].phrase.announcementOnly, true);
 	ui.receive({ requestId: 1, total: 1, confirmed: 1, failed: 0, disconnected: 0 });
 	assert.equal(ui.feedback(), "已开始报幕（1/1）");
+	assert.equal(ui.elements.state.textContent, "黑屏报幕");
+	assert.equal(ui.elements["now-playing"].textContent, "A");
 });
 
 test("播放与清屏共用有序连接，晚到的播放回执不覆盖清屏，重连不重发", async () => {

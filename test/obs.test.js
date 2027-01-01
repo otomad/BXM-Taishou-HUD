@@ -48,6 +48,43 @@ function createPlayer() {
 	return { elements, send, classes, timers, sockets, errors };
 }
 
+test("输出页无原生控件，定位和暂停只影响当前视频，片尾名单可回退后再次显示", async () => {
+	assert.doesNotMatch(html.match(/<video\b[^>]*>/)[0], /\bcontrols\b/);
+	const { elements: { video }, timers, classes, send, sockets } = createPlayer();
+	Object.assign(video, {
+		duration: 90, currentTime: 12, paused: false, ended: false,
+		pause() { this.paused = true; this.onpause?.(); },
+		async play() { this.paused = false; this.onplaying?.(); },
+	});
+	const phrase = { text: "A", description: "BV1", voter: "甲" };
+	await send({ id: 1, phrase });
+	assert.deepEqual(sockets[0].reports.at(-1), {
+		type: "progress", id: 1, position: 12, duration: 90, paused: false, ended: false,
+	});
+	const control = (action, position, id = 1) => send({ type: "transport", id, action, position });
+	await control("pause");
+	assert.equal(timers.size, 0);
+	assert.equal(sockets[0].reports.at(-1).paused, true);
+	await control("resume");
+	assert.equal(timers.size, 1);
+	await control("seek", 85);
+	video.onseeked();
+	assert.ok(classes.has("voter"));
+	await control("seek", 20);
+	video.onseeked();
+	assert.ok(classes.has("hide"));
+	video.currentTime = 85;
+	video.ontimeupdate();
+	assert.ok(!classes.has("hide") && classes.has("voter"));
+	await send({ id: 2, phrase });
+	await control("pause");
+	assert.equal(video.paused, false);
+	await send({ id: 3, phrase: null });
+	await control("resume", undefined, 2);
+	assert.equal(video.paused, true);
+	assert.equal(timers.size, 0);
+});
+
 test("切歌后只显示当前作品的投票人，清屏撤销翻页计时", async () => {
 	const { send, elements, timers, classes } = createPlayer();
 	const { video, status } = elements;
