@@ -19,6 +19,6 @@
 	"author": "",
 	"license": "GPL-3.0",
 	"dependencies": {
-		"ws": "^8.14.2"
+		"ws": "^8.23.4"
 	}
 }
